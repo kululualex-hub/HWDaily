@@ -3141,7 +3141,7 @@ def upload_installation_photo(photo_data, plant_name, case_name, machine_name):
     }
 
 
-def parse_installation_photo_list(value):
+def parse_installation_photo_list(value, *, preserve_positions=False):
     """解析新版裝機照片欄位；相容 JSON 陣列與單一舊值。"""
     cleaned_value = str(value or "").strip()
     if not cleaned_value:
@@ -3149,6 +3149,8 @@ def parse_installation_photo_list(value):
     try:
         parsed_value = json.loads(cleaned_value)
         if isinstance(parsed_value, list):
+            if preserve_positions:
+                return [str(item).strip() if item is not None else "" for item in parsed_value]
             return [str(item).strip() for item in parsed_value if str(item).strip()]
     except (TypeError, ValueError, json.JSONDecodeError):
         pass
@@ -3157,18 +3159,62 @@ def parse_installation_photo_list(value):
 
 def installation_photos_from_record(record):
     """將三個照片欄位合併成方便顯示與下載的結構。"""
-    names = parse_installation_photo_list(record.get("照片檔名", ""))
-    links = parse_installation_photo_list(record.get("照片連結", ""))
-    file_ids = parse_installation_photo_list(record.get("照片ID", ""))
+    names = parse_installation_photo_list(record.get("照片檔名", ""), preserve_positions=True)
+    links = parse_installation_photo_list(record.get("照片連結", ""), preserve_positions=True)
+    file_ids = parse_installation_photo_list(record.get("照片ID", ""), preserve_positions=True)
     photo_count = max(len(names), len(links), len(file_ids), 0)
     return [
         {
-            "附件檔名": names[index] if index < len(names) else f"裝機照片 {index + 1}",
+            "附件檔名": (names[index] if index < len(names) else "") or f"裝機照片 {index + 1}",
             "附件連結": links[index] if index < len(links) else "",
             "附件ID": file_ids[index] if index < len(file_ids) else "",
         }
         for index in range(photo_count)
     ]
+
+
+def add_installation_edit_photos(record, selected_files):
+    """上傳此次補選的照片，並保留原照片欄位中的對應及順序。"""
+    if not selected_files:
+        return {}
+    if len(selected_files) > 10:
+        raise ValueError("一次最多只能補傳 10 張照片。")
+
+    pending = []
+    for photo in selected_files:
+        data = photo.getvalue()
+        if not data:
+            raise ValueError(f"照片「{photo.name}」內容為空白。")
+        if len(data) > 10 * 1024 * 1024:
+            raise ValueError(f"照片「{photo.name}」不可超過 10 MB。")
+        pending.append({"name": photo.name, "type": photo.type or "image/jpeg", "data": data})
+
+    uploaded = []
+    try:
+        for photo in pending:
+            uploaded.append(upload_installation_photo(
+                photo, record.get("廠別", ""), record.get("案件", ""), record.get("機台名稱", "")
+            ))
+    except Exception:
+        # 此階段尚未寫入紀錄，只回收這次已確認上傳的新檔案。
+        for photo in uploaded:
+            if photo.get("id"):
+                try:
+                    delete_dev_attachment(photo["id"])
+                except Exception:
+                    pass
+        raise
+
+    existing = installation_photos_from_record(record)
+    return {
+        field: json.dumps([photo[old_key] for photo in existing]
+                          + [photo[new_key] for photo in uploaded], ensure_ascii=False)
+        for field, old_key, new_key in (
+            ("照片檔名", "附件檔名", "name"),
+            ("照片連結", "附件連結", "url"),
+            ("照片ID", "附件ID", "id"),
+        )
+    }
 
 
 def extract_drive_file_id(file_url):
@@ -7829,6 +7875,7 @@ def show_details_dialog(
             edited_checklist = str(row_data.get("項目確認", "")).strip()
             edited_remark = str(row_data.get("Remark", "")).strip()
             edited_order = str(row_data.get("訂單", "")).strip()
+            edited_photos = []
 
             if allow_full_edit:
                 edited_order = st.text_input(
@@ -7962,6 +8009,15 @@ def show_details_dialog(
                 ).strip()
                 edited_date = edited_date_value.strftime("%Y-%m-%d")
 
+                if st.session_state.get("user_permissions", {}).get("attachment_upload", True):
+                    edited_photos = st.file_uploader(
+                        "補傳裝機照片（可多選）",
+                        type=["jpg", "jpeg", "png", "webp", "heic"],
+                        accept_multiple_files=True,
+                        help="一次最多補傳 10 張，每張不超過 10 MB。儲存後會追加到原有照片，不會覆蓋。",
+                        key=f"dev_detail_photos_{record_key}_{st.session_state.get(reset_key, 0)}",
+                    ) or []
+
             edited_status = st.selectbox(
                 "狀態",
                 ["未完成", "執行中", "已完成"],
@@ -8019,7 +8075,11 @@ def show_details_dialog(
                         ),
                         "Remark": edited_remark,
                     })
+                    record_saved = False
                     try:
+                        if edited_photos:
+                            with st.spinner("正在上傳裝機照片..."):
+                                updated_record.update(add_installation_edit_photos(updated_record, edited_photos))
                         if str(row_data.get("_record_version", "")) == "legacy":
                             updated_record["來源版本"] = "舊版轉換"
                             updated_record["來源鍵"] = row_data.get("來源鍵", "")
@@ -8040,6 +8100,9 @@ def show_details_dialog(
                                 f"{updated_record.get('機台名稱', '')} → {edited_status}"
                             )
 
+                        record_saved = True
+                        if edited_photos:
+                            action_message += f"，已補傳 {len(edited_photos)} 張照片"
                         sales_progress_message = ""
                         if edited_status == "已完成" and not (order_changed and normalized_status == "已完成"):
                             sales_progress_message = apply_completed_installation_to_sales(
@@ -8069,7 +8132,15 @@ def show_details_dialog(
                         )
                         st.rerun()
                     except Exception as error:
-                        st.error(f"資料修改失敗：{error}")
+                        if record_saved:
+                            st.session_state.dev_flash_level = "warning"
+                            st.session_state.dev_flash_message = (
+                                f"{action_message}；後續同步或記錄失敗：{error}。請勿重複儲存。"
+                            )
+                            st.session_state[reset_key] = st.session_state.get(reset_key, 0) + 1
+                            st.rerun()
+                        else:
+                            st.error(f"資料修改未完成：{error}。如已上傳照片，請重新查詢確認後再試。")
 
             if str(row_data.get("_record_version", "")) == "new":
                 if st.button(
