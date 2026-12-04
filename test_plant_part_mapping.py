@@ -21,12 +21,12 @@ sheet = Mock()
 ns = dict(pd=pd, json=json, re=re, datetime=datetime,
           get_installation_comparison_worksheet=lambda: sheet,
           st=SimpleNamespace(session_state=SimpleNamespace(user_name='test', user_role='管理者')),
-          ws_log=Mock(), load_installation_excel_comparisons=Mock(),
+          ws_log=Mock(), load_installation_comparison_rows=sheet.get_all_records,
+          clear_installation_comparison_cache=Mock(),
           installation_excel_display_row=lambda data: dict(data),
           INSTALLATION_IDENTITY_FIELDS=['客戶簡稱', '品號'],
           INSTALLATION_QUANTITY_FIELDS=['訂單數量', '未交數量', '已交數量'])
 exec(compile(ast.Module(body=nodes, type_ignores=[]), 'app.py', 'exec'), ns)
-ns['load_unrecorded_installation_items'].clear = Mock()
 base = {'比較ID': 'C1', '紀錄類型': '新增項目', '處理狀態': '未紀錄',
         '資料JSON': json.dumps({'客戶簡稱': 'tsmc-14A', '品號': 'P1', '訂單': '001'})}
 sheet.get_all_records.return_value = [base]

@@ -18,9 +18,9 @@ base = {'比較ID': 'CMP1', '紀錄類型': '新增項目', '處理狀態': '已
         '新版本檔名': 'new.xlsx', '資料JSON': json.dumps({'訂單': '001', '品號': 'P1', '訂單數量': 3})}
 ns = dict(json=json, datetime=datetime, get_installation_comparison_worksheet=lambda: sheet,
           st=SimpleNamespace(session_state=SimpleNamespace(user_name='test', user_role='管理者')),
-          load_unrecorded_installation_items=Mock(), ws_log=Mock())
+          load_installation_comparison_rows=sheet.get_all_records,
+          clear_installation_comparison_cache=Mock(), ws_log=Mock())
 exec(compile(ast.Module(body=nodes, type_ignores=[]), 'app.py', 'exec'), ns)
-ns['load_installation_excel_comparisons'].clear = Mock()
 records = []
 for category, included in [('新增項目', True), ('新增項目', False),
                            ('刪除項目', True), ('數量變更', True)]:

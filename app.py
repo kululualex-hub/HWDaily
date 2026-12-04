@@ -4606,7 +4606,7 @@ def load_installation_excel_versions(order_number, part_number):
     """載入指定訂單、品號的所有 Excel 版本。"""
     excel_worksheet = get_installation_excel_worksheet()
     versions = {}
-    for sheet_row_number, row in enumerate(excel_worksheet.get_all_records(), start=2):
+    for sheet_row_number, row in enumerate(read_order_review_sheet(excel_worksheet.get_all_records), start=2):
         if (
             str(row.get("訂單", "")).strip() != order_number
             or str(row.get("品號", "")).strip() != part_number
@@ -4874,6 +4874,45 @@ def get_installation_comparison_worksheet():
     return comparison_worksheet
 
 
+def is_sheets_quota_error(error):
+    return isinstance(error, gspread.exceptions.APIError) and (
+        getattr(getattr(error, "response", None), "status_code", None) == 429
+        or getattr(error, "code", None) == 429
+    )
+
+
+def read_order_review_sheet(fetch):
+    """只重試讀取；最多三次，短暫退避並加抖動避免同時重送。"""
+    for delay in (2, 5):
+        try:
+            return fetch()
+        except gspread.exceptions.APIError as error:
+            if not is_sheets_quota_error(error):
+                raise
+            time.sleep(delay + secrets.randbelow(1000) / 1000)
+    return fetch()
+
+
+def show_order_review_load_error(context, error):
+    if is_sheets_quota_error(error):
+        st.warning(f"{context}：Google Sheets 讀取次數暫時達上限。請約 1 分鐘後再試，避免連續重新整理。")
+    else:
+        st.error(f"{context}：{error}")
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_installation_comparison_rows():
+    worksheet = get_installation_comparison_worksheet()
+    return read_order_review_sheet(worksheet.get_all_records)
+
+
+def clear_installation_comparison_cache():
+    """比較新增、撤回或狀態有變時，一起清除原始資料及兩種呈現快取。"""
+    load_installation_comparison_rows.clear()
+    load_installation_excel_comparisons.clear()
+    load_unrecorded_installation_items.clear()
+
+
 def save_installation_excel_comparison(
     previous_version,
     current_version,
@@ -4932,7 +4971,7 @@ def save_installation_excel_comparison(
         rows=comparison_worksheet.row_count + len(rows) + 50
     )
     comparison_worksheet.append_rows(rows, value_input_option="RAW")
-    load_unrecorded_installation_items.clear()
+    clear_installation_comparison_cache()
     return {
         "比較ID": comparison_id,
         "比較時間": comparison_time,
@@ -5045,8 +5084,7 @@ def delete_installation_excel_comparison(comparison_id, previous_filename="", pr
         }})
         worksheet.spreadsheet.batch_update({"requests": requests})
     load_installation_excel_versions.clear()
-    load_installation_excel_comparisons.clear()
-    load_unrecorded_installation_items.clear()
+    clear_installation_comparison_cache()
     result = st.session_state.get("installation_excel_last_result") or {}
     if result.get("比較ID") == comparison_id:
         st.session_state.installation_excel_last_result = None
@@ -5060,14 +5098,13 @@ def delete_installation_excel_comparison(comparison_id, previous_filename="", pr
 @st.cache_data(ttl=60, show_spinner=False)
 def load_installation_excel_comparisons():
     """載入所有已永久保存的 Excel 比較結果。"""
-    comparison_worksheet = get_installation_comparison_worksheet()
     comparisons = {}
     record_type_mapping = {
         "新增項目": "新增",
         "刪除項目": "刪除",
         "數量變更": "數量變更",
     }
-    for row in comparison_worksheet.get_all_records():
+    for row in load_installation_comparison_rows():
         comparison_id = str(row.get("比較ID", "")).strip()
         if not comparison_id:
             continue
@@ -5121,10 +5158,9 @@ def load_installation_excel_comparisons():
 @st.cache_data(ttl=30, show_spinner=False)
 def load_unrecorded_installation_items():
     """載入比較後新增、刪除或數量變更且尚未標記為已記錄的項目。"""
-    comparison_worksheet = get_installation_comparison_worksheet()
     unrecorded_items = []
     supported_record_types = {"新增項目", "刪除項目", "數量變更"}
-    comparison_rows = comparison_worksheet.get_all_records()
+    comparison_rows = load_installation_comparison_rows()
     mappings = build_plant_part_project_mappings(comparison_rows)
     for sheet_row, row in enumerate(comparison_rows, start=2):
         record_type = str(row.get("紀錄類型", "")).strip()
@@ -5224,8 +5260,7 @@ def mark_installation_items_recorded(sheet_rows, inclusion_details=None):
         updates,
         value_input_option="RAW",
     )
-    load_unrecorded_installation_items.clear()
-    load_installation_excel_comparisons.clear()
+    clear_installation_comparison_cache()
     st.session_state.installation_excel_last_result = None
     try:
         ws_log.append_row(
@@ -5326,9 +5361,7 @@ def build_plant_part_project_mappings(records):
 
 
 def load_plant_part_project_mappings():
-    return build_plant_part_project_mappings(
-        get_installation_comparison_worksheet().get_all_records()
-    )
+    return build_plant_part_project_mappings(load_installation_comparison_rows())
 
 
 def calculate_unrecorded_report_counts(item, existing_record=None):
@@ -5397,8 +5430,7 @@ def defer_pending_comparison(item):
     """只標記為未確定；不更動原始差異、統計或工程對照。"""
     comparison_sheet, row_number, _ = read_pending_comparison_item(item)
     comparison_sheet.update(range_name=f"K{row_number}", values=[["未確定"]], raw=True)
-    load_unrecorded_installation_items.clear()
-    load_installation_excel_comparisons.clear()
+    clear_installation_comparison_cache()
     st.session_state.installation_excel_last_result = None
 
 
@@ -5444,8 +5476,7 @@ def confirm_pending_comparison(item, area, plant, project, order, shipped, insta
     append_report_entry(area, plant, project, order, shipped, installed,
                         existing_record=latest, action=f"差異統計（{item['差異分類']}）",
                         comparison_update=update)
-    load_unrecorded_installation_items.clear()
-    load_installation_excel_comparisons.clear()
+    clear_installation_comparison_cache()
     st.session_state.installation_excel_last_result = None
 
 
@@ -5457,7 +5488,7 @@ def dismiss_unrecorded_report_dialog():
 
 
 @st.dialog("📋 處理未紀錄項目", on_dismiss=dismiss_unrecorded_report_dialog)
-def show_unrecorded_report_dialog(report_df):
+def show_unrecorded_report_dialog():
     """詢問是否列入統計，並在寫入前提供可修改的數量確認畫面。"""
     pending_data = st.session_state.installation_unrecorded_pending
     if not pending_data:
@@ -5523,6 +5554,17 @@ def show_unrecorded_report_dialog(report_df):
                     st.rerun()
                 except Exception as error:
                     st.error(f"狀態更新失敗：{error}")
+        return
+
+    try:
+        report_df = load_report_entry_records()
+        if report_df.empty:
+            report_df = pd.DataFrame(columns=["年度", "區域", "廠區", "工程名稱"])
+        report_df = report_df.drop_duplicates(
+            subset=["年度", "區域", "廠區", "工程名稱"], keep="last"
+        ).reset_index(drop=True)
+    except Exception as error:
+        show_order_review_load_error("無法讀取報告統計資料", error)
         return
 
     all_report_plants = [
@@ -5772,7 +5814,7 @@ def unrecorded_item_display_category(item):
     return str(item.get("差異分類", ""))
 
 
-def render_unrecorded_installation_items_panel(report_df, scope="report"):
+def render_unrecorded_installation_items_panel(scope="report"):
     """顯示未紀錄項目，勾選後依使用者確認決定是否更新報告統計。"""
     st.markdown("#### 客戶訂單差異待確認" if scope == "confirmation" else "#### 📋 未紀錄項目")
     if st.session_state.installation_unrecorded_flash:
@@ -5782,7 +5824,7 @@ def render_unrecorded_installation_items_panel(report_df, scope="report"):
     try:
         unrecorded_items = load_unrecorded_installation_items()
     except Exception as error:
-        st.error(f"無法讀取未紀錄項目：{error}")
+        show_order_review_load_error("無法讀取未紀錄項目", error)
         return
     st.caption(
         f"目前共有 {len(unrecorded_items)} 筆未紀錄項目。"
@@ -5900,7 +5942,7 @@ def render_unrecorded_installation_items_panel(report_df, scope="report"):
 
     if (st.session_state.installation_unrecorded_pending
             and st.session_state.installation_unrecorded_pending.get("來源", "report") == scope):
-        show_unrecorded_report_dialog(report_df)
+        show_unrecorded_report_dialog()
 
 
 def build_installation_comparison_excel(comparison, detail_only=False):
@@ -6093,7 +6135,7 @@ def render_installation_excel_version_area():
         versions = load_installation_excel_versions(order_number, part_number)
         comparison_history = load_installation_excel_comparisons()
     except Exception as error:
-        st.error(f"無法讀取 Excel 版本或比較紀錄：{error}")
+        show_order_review_load_error("無法讀取 Excel 版本或比較紀錄", error)
         return
 
     if comparison_history:
@@ -6205,8 +6247,6 @@ def render_installation_excel_version_area():
                 # 保留前版資料，供撤回比較時回復基準。
             # 寫入完成後才清除短期快取，下一次重跑只需各讀取一次最新資料。
             load_installation_excel_versions.clear()
-            if saved_comparison:
-                load_installation_excel_comparisons.clear()
             st.session_state.installation_excel_last_result = {
                 "訂單": order_number,
                 "品號": part_number,
@@ -6605,18 +6645,16 @@ def render_admin_order_review():
         return
     st.header("訂單差異待確認")
     st.caption("客戶訂單比對差異會依廠區、品號與既有工程對照分類；確認前不更新統計。")
-    with st.expander("客戶訂單明細 Excel 比較"):
-        render_installation_excel_version_area()
+    comparisons = st.expander(
+        "客戶訂單明細 Excel 比較", key="order_review_excel_comparison", on_change="rerun"
+    )
+    if comparisons.open:
+        with comparisons:
+            render_installation_excel_version_area()
     try:
-        pending_report_df = load_report_entry_records()
-        if pending_report_df.empty:
-            pending_report_df = pd.DataFrame(columns=["年度", "區域", "廠區", "工程名稱"])
-        pending_report_df = pending_report_df.drop_duplicates(
-            subset=["年度", "區域", "廠區", "工程名稱"], keep="last"
-        ).reset_index(drop=True)
-        render_unrecorded_installation_items_panel(pending_report_df, scope="confirmation")
+        render_unrecorded_installation_items_panel(scope="confirmation")
     except Exception as error:
-        st.error(f"客戶訂單差異待確認清單讀取失敗：{error}")
+        show_order_review_load_error("客戶訂單差異待確認清單讀取失敗", error)
 
 
 def select_pending_custom_installation_cases(records):

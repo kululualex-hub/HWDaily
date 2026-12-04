@@ -31,7 +31,7 @@ ns = dict(pd=pd, re=re, json=json, datetime=datetime, st=SimpleNamespace(session
           get_report_entry_worksheet=lambda:report, get_installation_comparison_worksheet=lambda:comparison,
           load_report_entry_records=loader, load_report_active_month=lambda:11,
           REPORT_ENTRY_HEADERS=headers, REPORT_MONTH_COLUMNS=headers[10:19], ws_log=Mock(),
-          load_unrecorded_installation_items=Mock(), load_installation_excel_comparisons=Mock())
+          clear_installation_comparison_cache=Mock())
 exec(compile(ast.Module(body=nodes, type_ignores=[]), 'app.py', 'exec'), ns)
 raw = {'品號':'P1','訂單數量':3,'已交數量':0,'未交數量':3}
 item = {'工作表列':2, '比較ID':'CMP1', '差異分類':'新增項目',
@@ -133,14 +133,14 @@ ui_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in
 for n in ui_nodes:
     n.decorator_list = []
 exec(compile(ast.Module(body=ui_nodes, type_ignores=[]), 'app.py', 'exec'), ui_ns)
-ui_ns["show_unrecorded_report_dialog"](pd.DataFrame())
+ui_ns["show_unrecorded_report_dialog"]()
 assert [call.args[0] for call in ui.button.call_args_list] == [
     "是，列入統計", "未確定", "不列入，改為已記錄",
 ]
 defer_choice.assert_called_once_with(item)
 assert ui.session_state.installation_unrecorded_pending is None
 ui.segmented_control.return_value = "未確定分類"
-ui_ns["render_unrecorded_installation_items_panel"](pd.DataFrame(), scope="confirmation")
+ui_ns["render_unrecorded_installation_items_panel"](scope="confirmation")
 assert "未確定分類" in ui.segmented_control.call_args.args[1]
 assert ui.segmented_control.call_args.kwargs["format_func"]("未確定分類") == "未確定分類（0）"
 ui.info.assert_called_once_with("目前沒有未紀錄項目。")

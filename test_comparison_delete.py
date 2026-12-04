@@ -38,7 +38,8 @@ ns = dict(st=SimpleNamespace(session_state=state),
           load_installation_excel_versions=versions,
           INSTALLATION_TARGET_PART_NUMBER='PM-0001-00',
           load_installation_excel_comparisons=history,
-          load_unrecorded_installation_items=pending)
+          load_unrecorded_installation_items=pending,
+          clear_installation_comparison_cache=lambda: (history.clear(), pending.clear()))
 exec(compile(ast.Module(body=[node], type_ignores=[]), 'app.py', 'exec'), ns)
 delete = lambda identity: ns['delete_installation_excel_comparison'](identity, 'previous.xlsx', b'excel')
 assert delete('A') == 3

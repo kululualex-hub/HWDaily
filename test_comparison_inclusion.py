@@ -15,9 +15,9 @@ base = {'比較ID': 'CMP1', '紀錄類型': '新增項目', '處理狀態': '未
 sheet.get_all_records.return_value = [base]
 ns = dict(json=json, datetime=datetime, get_installation_comparison_worksheet=lambda: sheet,
           st=SimpleNamespace(session_state=SimpleNamespace(user_name='test', user_role='管理者')),
-          load_unrecorded_installation_items=Mock(), ws_log=Mock())
+          load_installation_comparison_rows=sheet.get_all_records,
+          clear_installation_comparison_cache=Mock(), ws_log=Mock())
 exec(compile(ast.Module(body=nodes, type_ignores=[]), 'app.py', 'exec'), ns)
-ns['load_installation_excel_comparisons'].clear = Mock()
 mark = ns['mark_installation_items_recorded']
 mark([2], inclusion_details={'工程名稱': 'test'})
 included_payload = sheet.batch_update.call_args.args[0][0]['values'][0][0]

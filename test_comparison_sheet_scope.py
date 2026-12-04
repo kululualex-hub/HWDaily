@@ -20,6 +20,7 @@ for node in tree.body:
 worksheet = Mock()
 workbook = Mock(sheetnames=['已確認，未結案 (含合約訂單欄位)'])
 ns = dict(json=json, re=re, io=io, load_workbook=lambda *a, **kw: workbook,
+          read_order_review_sheet=lambda fetch: fetch(),
           get_installation_excel_worksheet=lambda: worksheet)
 exec(compile(ast.Module(body=nodes, type_ignores=[]), 'app.py', 'exec'), ns)
 def record(order, part, sheet):

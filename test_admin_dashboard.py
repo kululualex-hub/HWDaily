@@ -83,7 +83,13 @@ assert any(call.args == ("下拉式選項管理",) and call.kwargs["args"] == ("
            for call in ui.button.call_args_list)
 assert ns["ADMIN_PAGE_LABELS"]["attendance"] == "每月未出勤"
 assert destinations <= ns["ADMIN_PAGE_LABELS"].keys()
-assert source.count('render_unrecorded_installation_items_panel(pending_report_df, scope="confirmation")') == 1
+assert source.count('render_unrecorded_installation_items_panel(scope="confirmation")') == 1
+ui.expander.return_value.open = False
+ns["render_admin_order_review"]()
+comparison_ui.assert_not_called()
+queue_ui.assert_called_once_with(scope="confirmation")
+queue_ui.reset_mock()
+ui.expander.return_value.open = True
 ns["render_admin_order_review"]()
 comparison_ui.assert_called_once_with()
 queue_ui.assert_called_once()
