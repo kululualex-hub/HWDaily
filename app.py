@@ -602,6 +602,26 @@ def load_report_active_month():
     return default_month
 
 
+def latest_report_settled_month(setting_records):
+    """只認正式結算操作；手動切換統計月份不等於結算。"""
+    for record in reversed(setting_records):
+        if str(record.get("設定鍵", "")).strip() != "目前統計月份":
+            continue
+        match = re.fullmatch(r"結算\s+(\d+)\s+月並切換至\s+(\d+)\s+月",
+                             str(record.get("操作", "")).strip())
+        if not match:
+            continue
+        settled, next_month = map(int, match.groups())
+        if 4 <= settled < 12 and next_month == settled + 1:
+            return settled
+    return None
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_report_latest_settled_month():
+    return latest_report_settled_month(get_report_settings_worksheet().get_all_records())
+
+
 def set_report_active_month(month_value, action):
     """以歷史追加方式保存目前統計月份。"""
     month_value = int(month_value)
@@ -615,6 +635,7 @@ def set_report_active_month(month_value, action):
         value_input_option="USER_ENTERED",
     )
     load_report_active_month.clear()
+    load_report_latest_settled_month.clear()
     try:
         ws_log.append_row(
             [
@@ -995,6 +1016,13 @@ def format_report_completion_rate(value):
     if isinstance(value, (int, float)):
         return f"{float(value):.0%}"
     return str(value).strip()
+
+
+def recent_report_completion_columns(settled_month):
+    """顯示截至最新結算月的連續三個月份，不依儲存格是否有值篩選。"""
+    if settled_month is None:
+        return []
+    return [f"{month}月份完成率" for month in range(settled_month - 2, settled_month + 1)]
 
 
 def report_completion_rate_number(value):
@@ -1985,6 +2013,7 @@ def render_report_area():
             )
         report_df = load_report_entry_records()
         active_report_month = load_report_active_month()
+        settled_report_month = load_report_latest_settled_month()
         report_df = report_df.drop_duplicates(
             subset=["年度", "區域", "廠區", "工程名稱"],
             keep="last",
@@ -2329,14 +2358,12 @@ def render_report_area():
             st.metric(metric_label, f"{metric_values[metric_label]:,} 台")
 
     display_df = filtered_df.copy()
-    report_month_columns = [
-        column for column in display_df.columns
-        if column.endswith("月份完成率")
-    ]
+    report_month_columns = recent_report_completion_columns(settled_report_month)
     for month_column in report_month_columns:
-        display_df[month_column] = display_df[month_column].apply(
-            format_report_completion_rate
-        )
+        if month_column in display_df.columns:
+            display_df[month_column] = display_df[month_column].apply(format_report_completion_rate)
+        else:
+            display_df[month_column] = ""
     for count_column in REPORT_COUNT_COLUMNS:
         if count_column in display_df.columns:
             display_df[count_column] = display_df[count_column].astype(int)
@@ -2351,6 +2378,13 @@ def render_report_area():
         if column in display_df.columns
     ]
     st.markdown(f"#### 搜尋結果（{len(display_df)} 筆工程）")
+    if settled_report_month is None:
+        st.caption("尚無正式結算紀錄；目前只顯示工程與數量。月份資料仍保留在報告資料及 Excel 匯出。")
+    else:
+        st.caption(
+            f"顯示 {settled_report_month - 2} 至 {settled_report_month} 月完成率"
+            "（截至最新結算月份，無資料保留空白）；較早月份仍保留在報告資料及 Excel 匯出。"
+        )
     st.dataframe(
         display_df[display_columns],
         hide_index=True,
@@ -5096,7 +5130,8 @@ def load_unrecorded_installation_items():
         record_type = str(row.get("紀錄類型", "")).strip()
         if record_type not in supported_record_types:
             continue
-        if str(row.get("處理狀態", "")).strip() != "未紀錄":
+        record_status = str(row.get("處理狀態", "")).strip()
+        if record_status not in {"未紀錄", "未確定"}:
             continue
         try:
             saved_record = json.loads(str(row.get("資料JSON", "")))
@@ -5145,7 +5180,7 @@ def load_unrecorded_installation_items():
             "配對工程": mapped.get("工程名稱", ""),
             "工程配對狀態": "已配對" if mapped else "待配對",
             "數量變更內容": quantity_change_text,
-            "紀錄狀態": "未紀錄",
+            "紀錄狀態": record_status,
             "_原始差異資料": saved_record,
         })
     return unrecorded_items
@@ -5336,23 +5371,40 @@ def calculate_unrecorded_report_counts(item, existing_record=None):
     }
 
 
-def confirm_pending_comparison(item, area, plant, project, order, shipped, installed, existing_record):
-    """確認前重讀狀態與報告基準，並將報告與已記錄標記一起寫入。"""
+def read_pending_comparison_item(item):
+    """重讀差異並核對列號、內容與目前狀態，避免對過期畫面寫入。"""
     if st.session_state.get("user_role") != "管理者":
-        raise PermissionError("僅管理者可確認更新報告統計。")
+        raise PermissionError("僅管理者可處理訂單差異。")
     comparison_sheet = get_installation_comparison_worksheet()
     rows = comparison_sheet.get_all_records()
     row_number = int(item["工作表列"])
     if row_number < 2 or row_number - 2 >= len(rows):
         raise ValueError("比較紀錄已變更，請重新整理。")
     row = rows[row_number - 2]
-    if (str(row.get("比較ID", "")) != str(item.get("比較ID", ""))
+    current_status = str(row.get("處理狀態", "")).strip()
+    if (str(row.get("比較ID", "")).strip() != str(item.get("比較ID", "")).strip()
             or row.get("紀錄類型") != item.get("差異分類")
-            or row.get("處理狀態") != "未紀錄"):
+            or current_status not in {"未紀錄", "未確定"}
+            or current_status != item.get("紀錄狀態", "未紀錄")):
         raise ValueError("這筆差異已處理或已變更，未再次加算；請重新整理。")
     payload = json.loads(row.get("資料JSON") or "{}")
     if payload != item.get("_原始差異資料"):
         raise ValueError("比較內容已變更，請重新選取並確認。")
+    return comparison_sheet, row_number, payload
+
+
+def defer_pending_comparison(item):
+    """只標記為未確定；不更動原始差異、統計或工程對照。"""
+    comparison_sheet, row_number, _ = read_pending_comparison_item(item)
+    comparison_sheet.update(range_name=f"K{row_number}", values=[["未確定"]], raw=True)
+    load_unrecorded_installation_items.clear()
+    load_installation_excel_comparisons.clear()
+    st.session_state.installation_excel_last_result = None
+
+
+def confirm_pending_comparison(item, area, plant, project, order, shipped, installed, existing_record):
+    """確認前重讀狀態與報告基準，並將報告與已記錄標記一起寫入。"""
+    comparison_sheet, row_number, payload = read_pending_comparison_item(item)
     load_report_entry_records.clear()
     current = load_report_entry_records()
     if current.empty:
@@ -5428,7 +5480,7 @@ def show_unrecorded_report_dialog(report_df):
 
     if pending_data.get("步驟") == "詢問":
         st.warning("這筆差異是否要列入報告統計？")
-        include_col, exclude_col = st.columns(2)
+        include_col, defer_col, exclude_col = st.columns(3)
         with include_col:
             if st.button(
                 "是，列入統計",
@@ -5438,6 +5490,21 @@ def show_unrecorded_report_dialog(report_df):
             ):
                 st.session_state.installation_unrecorded_pending["步驟"] = "確認數量"
                 st.rerun()
+        with defer_col:
+            if st.button(
+                "未確定",
+                use_container_width=True,
+                disabled=item.get("紀錄狀態") == "未確定",
+                help="先移到「未確定分類」，保留待確認，不更新報告統計。",
+                key=f"unrecorded_defer_{sheet_row}_{dialog_key}",
+            ):
+                try:
+                    defer_pending_comparison(item)
+                    dismiss_unrecorded_report_dialog()
+                    st.session_state.installation_unrecorded_flash = "已移至「未確定分類」，未更新報告統計。"
+                    st.rerun()
+                except Exception as error:
+                    st.error(f"狀態更新失敗：{error}")
         with exclude_col:
             if st.button(
                 "不列入，改為已記錄",
@@ -5445,6 +5512,7 @@ def show_unrecorded_report_dialog(report_df):
                 key=f"unrecorded_exclude_{sheet_row}_{dialog_key}",
             ):
                 try:
+                    read_pending_comparison_item(item)
                     mark_installation_items_recorded([sheet_row])
                     st.session_state.installation_unrecorded_pending = None
                     st.session_state.installation_unrecorded_flash = (
@@ -5662,7 +5730,7 @@ def show_unrecorded_report_dialog(report_df):
                     st.error(f"報告更新失敗：{error}")
     with cancel_col:
         if st.button(
-            "取消，保留未紀錄",
+            "取消，保留目前狀態",
             use_container_width=True,
             key=f"unrecorded_cancel_{sheet_row}_{dialog_key}",
         ):
@@ -5691,9 +5759,15 @@ def installation_order_fields(selected_order_record, manual_order_number):
     return {"訂單": str(manual_order_number or "").strip(), "業務紀錄ID": ""}
 
 
+def is_unrecorded_manpower_item(item):
+    return str(item.get("品號", "")).strip().upper() == "PM-0001-00"
+
+
 def unrecorded_item_display_category(item):
-    """人力依品號獨立顯示，保留原始差異分類供後續統計使用。"""
-    if str(item.get("品號", "")).strip().upper() == "PM-0001-00":
+    """只有手動標記的差異才移至未確定分類。"""
+    if item.get("紀錄狀態") == "未確定":
+        return "未確定分類"
+    if is_unrecorded_manpower_item(item):
         return "人力"
     return str(item.get("差異分類", ""))
 
@@ -5710,15 +5784,11 @@ def render_unrecorded_installation_items_panel(report_df, scope="report"):
     except Exception as error:
         st.error(f"無法讀取未紀錄項目：{error}")
         return
-    if not unrecorded_items:
-        st.info("目前沒有未紀錄項目。")
-        return
-
     st.caption(
         f"目前共有 {len(unrecorded_items)} 筆未紀錄項目。"
         "一次勾選一筆，系統會先詢問是否列入報告統計。"
     )
-    category_order = ["新增項目", "刪除項目", "數量變更", "人力"]
+    category_order = ["新增項目", "刪除項目", "數量變更", "人力", "未確定分類"]
     category_counts = {
         category: sum(
             unrecorded_item_display_category(item) == category
@@ -5741,6 +5811,11 @@ def render_unrecorded_installation_items_panel(report_df, scope="report"):
         for item in unrecorded_items
         if unrecorded_item_display_category(item) == active_category
     ]
+    if active_category == "未確定分類":
+        st.caption("這裡只顯示手動標記為「未確定」的項目。可重新選取，決定是否列入統計。")
+    if not unrecorded_items:
+        st.info("目前沒有未紀錄項目。")
+        return
     project_groups = sorted({
         (item.get("配對廠區", ""), item.get("配對工程", ""))
         for item in category_items if item.get("配對工程")
@@ -5758,7 +5833,7 @@ def render_unrecorded_installation_items_panel(report_df, scope="report"):
                           if (item.get("配對廠區", ""), item.get("配對工程", "")) == group_choice]
     selected_rows = []
     if not category_items:
-        st.info(f"目前沒有未紀錄的{active_category}。")
+        st.info(f"「{active_category}」目前沒有待確認的項目。")
     else:
         editor_rows = []
         for item in category_items:
@@ -8368,12 +8443,35 @@ def dismiss_dev_reason_dialog():
     st.session_state.dev_pending_preview = None
 
 
+def build_previous_installation_prefill(previous_record):
+    """帶入前次內容，日期採原紀錄的裝機日期，而非建立或修改時間。"""
+    previous_date = str(previous_record.get("日期") or "").strip() or "日期未記錄"
+
+    def dated_note(field, label):
+        note = str(previous_record.get(field) or "").strip()
+        return f"【前次裝機 {previous_date}｜{label}】\n{note}" if note else ""
+
+    return {
+        "項目確認": previous_record.get("項目確認", ""),
+        "狀態": previous_record.get("狀態", "未完成"),
+        "Remark": dated_note("Remark", "備註"),
+        "未完成或缺貨原因": dated_note("未完成或缺貨原因", "未完成原因"),
+        "資料來源": previous_record.get("資料來源", "開發區裝機紀錄"),
+        "日期": previous_date,
+    }
+
+
 def prepare_dev_preview(record):
     """依狀態決定直接預覽，或先要求輸入原因。"""
     if record.get("狀態") == "未完成":
         st.session_state.dev_add_preview = None
         st.session_state.dev_pending_preview = record
     else:
+        previous_reason = str(record.get("未完成或缺貨原因") or "").strip()
+        if previous_reason:
+            # 本次已完成時，前次原因保存在備註，不作為本次未完成原因。
+            remark = str(record.get("Remark") or "").strip()
+            record["Remark"] = "\n\n".join(text for text in (remark, previous_reason) if text)
         record["未完成或缺貨原因"] = ""
         st.session_state.dev_pending_preview = None
         st.session_state.dev_add_preview = record
@@ -8389,9 +8487,10 @@ def show_dev_reason_dialog():
     st.warning(f"目前狀態為「{status}」，請記錄原因後再繼續。")
     reason = st.text_area(
         "原因 *",
+        value=pending_record.get("未完成或缺貨原因", ""),
         placeholder="請輸入未完成的原因",
         height=140,
-        key=f"dev_reason_{st.session_state.dev_reason_dialog_key}",
+        key=f"dev_reason_{st.session_state.dev_reason_dialog_key}_{pending_record.get('_送出識別碼', '')}",
     )
 
     confirm_col, cancel_col = st.columns(2)
@@ -8417,50 +8516,6 @@ def dismiss_previous_record_dialog():
     st.session_state.dev_pending_previous_record = None
 
 
-def mark_previous_installation_in_progress(previous_record):
-    """帶入舊內容時，將來源紀錄標記為執行中；舊版以新版轉換保存。"""
-    record_id = str(previous_record.get("紀錄ID", "")).strip()
-    source_key = str(previous_record.get("來源鍵", "")).strip()
-    current_new_records = load_new_installation_records()
-    existing_record = next(
-        (
-            record
-            for record in current_new_records
-            if (
-                record_id
-                and str(record.get("紀錄ID", "")).strip() == record_id
-            )
-            or (
-                source_key
-                and str(record.get("來源鍵", "")).strip() == source_key
-            )
-        ),
-        None,
-    )
-
-    if existing_record:
-        if str(existing_record.get("狀態", "")).strip() in {"執行中", "完成", "已完成"}:
-            return str(existing_record.get("紀錄ID", "")).strip()
-        updated_record = dict(existing_record)
-        updated_record["狀態"] = "執行中"
-        updated_record["Remark"] = installation_status_remark(existing_record, "執行中")
-        update_new_installation_record(existing_record, updated_record)
-        return str(existing_record.get("紀錄ID", "")).strip()
-
-    if not source_key:
-        raise ValueError("找不到被帶入紀錄的識別資料，無法更新為執行中。")
-
-    converted_record = dict(previous_record)
-    converted_record.update({
-        "紀錄ID": uuid.uuid4().hex,
-        "狀態": "執行中",
-        "Remark": installation_status_remark(previous_record, "執行中"),
-        "來源版本": "舊版轉換",
-        "來源鍵": source_key,
-    })
-    return append_new_installation_record(converted_record)
-
-
 @st.dialog("🔎 發現未完成紀錄", on_dismiss=dismiss_previous_record_dialog)
 def show_previous_record_dialog():
     pending_data = st.session_state.dev_pending_previous_record
@@ -8470,10 +8525,13 @@ def show_previous_record_dialog():
     identity_data = dict(pending_data["基本資料"])
     previous_record = pending_data["上次資料"]
     st.warning("相同廠別、案件與機台名稱有未完成紀錄，是否帶入上次資料？")
+    st.caption("帶入只會預填表單；確認新增且儲存成功後，才更新前筆狀態並移出待追蹤。")
     st.markdown(f"**資料來源：** {previous_record.get('資料來源', '開發區裝機紀錄')}")
     st.markdown(f"**廠別：** {identity_data.get('廠別', '')}")
     st.markdown(f"**案件：** {identity_data.get('案件', '')}")
     st.markdown(f"**機台名稱：** {identity_data.get('機台名稱', '')}")
+    st.markdown("**上次裝機日期：**")
+    st.text(str(previous_record.get("日期") or "日期未記錄"))
     st.markdown(
         f"**上次狀態：** "
         f"{previous_record.get('原始狀態', previous_record.get('狀態', ''))}"
@@ -8482,36 +8540,20 @@ def show_previous_record_dialog():
     st.write(previous_record.get("項目確認", ""))
     st.markdown("**上次備註：**")
     st.write(previous_record.get("Remark", "") or "（無備註）")
+    if previous_record.get("未完成或缺貨原因"):
+        st.markdown("**上次未完成原因：**")
+        st.text(format_incomplete_reason(previous_record["未完成或缺貨原因"]))
 
     bring_col, keep_col = st.columns(2)
     with bring_col:
         if st.button("帶入上次資料", type="primary", use_container_width=True):
-            try:
-                mark_previous_installation_in_progress(previous_record)
-                log_dev_delete_action(
-                    (
-                        "帶入未完成資料並改為執行中："
-                        f"{identity_data.get('廠別', '')}／"
-                        f"{identity_data.get('案件', '')}／"
-                        f"{identity_data.get('機台名稱', '')}"
-                    ),
-                    str(previous_record.get("狀態", "未完成")),
-                    "執行中",
-                )
-                st.session_state.dev_identity_draft = identity_data
-                st.session_state.dev_loaded_case = identity_data["案件"]
-                st.session_state.dev_previous_prefill = {
-                    "項目確認": previous_record.get("項目確認", ""),
-                    "狀態": previous_record.get("狀態", "未完成"),
-                    "Remark": previous_record.get("Remark", ""),
-                    "資料來源": previous_record.get("資料來源", "開發區裝機紀錄"),
-                }
-                st.session_state.dev_pending_previous_record = None
-                st.session_state.dev_add_form_key += 1
-                st.session_state.dev_checklist_key += 1
-                st.rerun()
-            except Exception as error:
-                st.error(f"帶入失敗，原紀錄尚未改為執行中：{error}")
+            st.session_state.dev_identity_draft = identity_data
+            st.session_state.dev_loaded_case = identity_data["案件"]
+            st.session_state.dev_previous_prefill = build_previous_installation_prefill(previous_record)
+            st.session_state.dev_pending_previous_record = None
+            st.session_state.dev_add_form_key += 1
+            st.session_state.dev_checklist_key += 1
+            st.rerun()
     with keep_col:
         if st.button("不帶入，繼續輸入", use_container_width=True):
             st.session_state.dev_identity_draft = identity_data
@@ -8997,7 +9039,7 @@ def render_admin_overview():
         pass
     try:
         review = sum(
-            unrecorded_item_display_category(item) != "人力"
+            not is_unrecorded_manpower_item(item)
             for item in load_unrecorded_installation_items()
         )
     except Exception:
@@ -9472,7 +9514,10 @@ if tab2 is not None:
                             + "、".join(identity_data["批次已有未完成機台"])
                         )
                     if previous_prefill.get("資料來源"):
-                        st.caption(f"已帶入來源：{previous_prefill['資料來源']}（唯讀參考）")
+                        st.caption(
+                            f"已帶入來源：{previous_prefill['資料來源']}｜"
+                            f"前次裝機日期：{previous_prefill.get('日期') or '日期未記錄'}"
+                        )
                 with identity_action_col:
                     if st.button(
                         "重新選擇",
@@ -9650,6 +9695,7 @@ if tab2 is not None:
                         "安裝人員": "、".join(dev_installers) if dev_installers else "未指定",
                         "狀態": dev_status,
                         "Remark": dev_remark.strip(),
+                        "未完成或缺貨原因": previous_prefill.get("未完成或缺貨原因", ""),
                         "_待上傳照片": [
                             {
                                 "name": photo.name,
@@ -9761,6 +9807,7 @@ if tab2 is not None:
                                 test_record["機台名稱"] = machine_name
                                 batch_records.append(test_record)
 
+                            # 只有新紀錄確認寫入後，才能讓原本待追蹤的紀錄退出清單。
                             new_record_ids = append_new_installation_records(batch_records)
                             record_saved = True
                             sales_progress_messages = []

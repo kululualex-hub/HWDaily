@@ -5,14 +5,15 @@ import re
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 import pandas as pd
 
 source = Path(__file__).with_name('app.py').read_text(encoding='utf-8')
 tree = ast.parse(source)
 compile(source, 'app.py', 'exec')
 names = {'append_report_entry', 'report_integer', 'normalize_report_plant_name',
-         'calculate_unrecorded_report_counts', 'confirm_pending_comparison'}
+         'calculate_unrecorded_report_counts', 'confirm_pending_comparison',
+         'read_pending_comparison_item', 'defer_pending_comparison'}
 nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
 for n in nodes:
     n.decorator_list = []
@@ -69,6 +70,21 @@ except ValueError:
     pass
 report.spreadsheet.batch_update.assert_not_called()
 comparison.get_all_records.return_value = [row]
+defer = ns['defer_pending_comparison']
+defer(item)
+comparison.update.assert_called_once_with(range_name='K2', values=[['未確定']], raw=True)
+report.spreadsheet.batch_update.assert_not_called()
+comparison.get_all_records.return_value = [{**row, '處理狀態':'未確定'}]
+try:
+    confirm(item,'北','T8','Test',13,4,2,existing)
+    raise AssertionError('stale pre-deferral screen accepted')
+except ValueError:
+    pass
+report.spreadsheet.batch_update.assert_not_called()
+confirm({**item,'紀錄狀態':'未確定'},'北','T8','Test',13,4,2,existing)
+report.spreadsheet.batch_update.assert_called_once()
+report.spreadsheet.batch_update.reset_mock()
+comparison.get_all_records.return_value = [row]
 loader.return_value = pd.DataFrame([{**existing,'訂單數量':12}])
 try:
     confirm(item,'北','T8','Test',13,4,2,existing)
@@ -90,7 +106,43 @@ try:
     raise AssertionError('unauthorized confirmation')
 except PermissionError:
     pass
+try:
+    defer(item)
+    raise AssertionError('unauthorized deferral')
+except PermissionError:
+    pass
 assert 'scope="confirmation"' in source
 assert '"訂單增加量": deltas["訂單變化"]' in source
 assert '"已出貨增加量": deltas["已出貨變化"]' in source
+
+# The pictured prompt exposes all three decisions; the category stays visible even when empty.
+ui = MagicMock()
+ui.session_state = SimpleNamespace(
+    installation_unrecorded_pending={"步驟": "詢問", "項目": item},
+    installation_unrecorded_grid_key=0, installation_unrecorded_dialog_key=0,
+    installation_unrecorded_flash="",
+)
+ui.columns.return_value = [MagicMock(), MagicMock(), MagicMock()]
+ui.button.side_effect = lambda label, **_: label == "未確定"
+defer_choice = Mock()
+ui_ns = dict(st=ui, normalize_report_plant_name=ns["normalize_report_plant_name"],
+             defer_pending_comparison=defer_choice, load_unrecorded_installation_items=lambda: [])
+ui_names = {"show_unrecorded_report_dialog", "dismiss_unrecorded_report_dialog",
+            "render_unrecorded_installation_items_panel"}
+ui_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ui_names]
+for n in ui_nodes:
+    n.decorator_list = []
+exec(compile(ast.Module(body=ui_nodes, type_ignores=[]), 'app.py', 'exec'), ui_ns)
+ui_ns["show_unrecorded_report_dialog"](pd.DataFrame())
+assert [call.args[0] for call in ui.button.call_args_list] == [
+    "是，列入統計", "未確定", "不列入，改為已記錄",
+]
+defer_choice.assert_called_once_with(item)
+assert ui.session_state.installation_unrecorded_pending is None
+ui.segmented_control.return_value = "未確定分類"
+ui_ns["render_unrecorded_installation_items_panel"](pd.DataFrame(), scope="confirmation")
+assert "未確定分類" in ui.segmented_control.call_args.args[1]
+assert ui.segmented_control.call_args.kwargs["format_func"]("未確定分類") == "未確定分類（0）"
+ui.info.assert_called_once_with("目前沒有未紀錄項目。")
+ui.data_editor.assert_not_called()
 print('pending comparison deltas, atomic confirmation and stale-state tests passed')

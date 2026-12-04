@@ -13,7 +13,7 @@ tree = ast.parse(source)
 compile(source, "app.py", "exec")
 names = {"ADMIN_NAV_GROUPS", "ADMIN_PAGE_LABELS", "open_admin_page",
          "needs_installation_tracking", "render_admin_overview",
-         "unrecorded_item_display_category", "render_admin_order_review",
+         "unrecorded_item_display_category", "is_unrecorded_manpower_item", "render_admin_order_review",
          "select_pending_custom_installation_cases", "render_local_timetree_schedule",
          "render_morning_page"}
 nodes = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in names)
@@ -48,9 +48,9 @@ ns = dict(st=ui, pd=pd, load_new_installation_records=lambda: new,
           legacy_records_for_new_interface=lambda: legacy,
           CUSTOM_CASE_PENDING_SOURCE="待確認", CUSTOM_CASE_SETUP_SOURCE="待設定",
           load_unrecorded_installation_items=lambda: [
-              {"品號": " pm-0001-00 ", "差異分類": "新增項目"},
+              {"品號": " pm-0001-00 ", "差異分類": "新增項目", "紀錄狀態": "未確定"},
               {"品號": "A", "差異分類": "刪除項目"},
-              {"品號": "B", "差異分類": "數量變更"},
+              {"品號": "B", "差異分類": "數量變更", "紀錄狀態": "未確定"},
           ],
           render_installation_excel_version_area=comparison_ui,
           render_unrecorded_installation_items_panel=queue_ui,
