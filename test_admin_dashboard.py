@@ -15,7 +15,7 @@ names = {"ADMIN_NAV_GROUPS", "ADMIN_PAGE_LABELS", "open_admin_page",
          "needs_installation_tracking", "render_admin_overview",
          "unrecorded_item_display_category", "is_unrecorded_manpower_item", "render_admin_order_review",
          "select_pending_custom_installation_cases", "render_local_timetree_schedule",
-         "render_morning_page"}
+         "render_morning_page", "render_active_user_tabs"}
 nodes = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in names)
          or (isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
              and n.targets[0].id in names)]
@@ -56,6 +56,13 @@ ns = dict(st=ui, pd=pd, load_new_installation_records=lambda: new,
           render_unrecorded_installation_items_panel=queue_ui,
           load_report_entry_records=lambda: pd.DataFrame())
 exec(compile(ast.Module(body=nodes, type_ignores=[]), "app.py", "exec"), ns)
+morning_tab, add_tab, tracking_tab = (SimpleNamespace(open=opened) for opened in (True, False, False))
+ui.tabs.return_value = [morning_tab, add_tab, tracking_tab]
+specs = [("morning", "晨會"), ("add", "新增"), ("tracking", "待追蹤")]
+assert ns["render_active_user_tabs"](specs) == {"morning": morning_tab}
+ui.tabs.assert_called_once_with(["晨會", "新增", "待追蹤"], key="hwdaily_user_tabs", on_change="rerun")
+morning_tab.open, tracking_tab.open = False, True
+assert ns["render_active_user_tabs"](specs) == {"tracking": tracking_tab}
 route = ns["open_admin_page"]
 route("accounts")
 assert "admin_page" not in state

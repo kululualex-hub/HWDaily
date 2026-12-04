@@ -13,7 +13,8 @@ tree = ast.parse(source)
 compile(source, 'app.py', 'exec')
 names = {'append_report_entry', 'report_integer', 'normalize_report_plant_name',
          'calculate_unrecorded_report_counts', 'confirm_pending_comparison',
-         'read_pending_comparison_item', 'defer_pending_comparison'}
+         'read_pending_comparison_item', 'defer_pending_comparison',
+         'mark_installation_items_recorded'}
 nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
 for n in nodes:
     n.decorator_list = []
@@ -31,13 +32,16 @@ ns = dict(pd=pd, re=re, json=json, datetime=datetime, st=SimpleNamespace(session
           get_report_entry_worksheet=lambda:report, get_installation_comparison_worksheet=lambda:comparison,
           load_report_entry_records=loader, load_report_active_month=lambda:11,
           REPORT_ENTRY_HEADERS=headers, REPORT_MONTH_COLUMNS=headers[10:19], ws_log=Mock(),
-          clear_installation_comparison_cache=Mock())
+          clear_installation_comparison_cache=Mock(), read_order_review_sheet=lambda fetch: fetch())
 exec(compile(ast.Module(body=nodes, type_ignores=[]), 'app.py', 'exec'), ns)
 raw = {'品號':'P1','訂單數量':3,'已交數量':0,'未交數量':3}
 item = {'工作表列':2, '比較ID':'CMP1', '差異分類':'新增項目',
         '_原始差異資料':raw, **raw}
 row = {'比較ID':'CMP1', '紀錄類型':'新增項目', '處理狀態':'未紀錄', '資料JSON':json.dumps(raw)}
-comparison.get_all_records.return_value = [row]
+def set_live_row(record):
+    comparison.get.return_value = [[record['比較ID'], record['紀錄類型'], *([''] * 7),
+                                    record['資料JSON'], record['處理狀態']]]
+set_live_row(row)
 calculate = ns['calculate_unrecorded_report_counts']
 assert calculate(item, existing)['訂單變化'] == 3
 assert calculate({**item,'差異分類':'刪除項目'},existing)['已出貨變化'] == 3
@@ -62,19 +66,19 @@ payload = json.loads(saved[0]['userEnteredValue']['stringValue'])
 assert payload['_品號工程對照']['品號'] == 'P1'
 assert payload['_報告統計']['列入統計'] is True
 report.spreadsheet.batch_update.reset_mock()
-comparison.get_all_records.return_value = [{**row,'處理狀態':'已記錄'}]
+set_live_row({**row,'處理狀態':'已記錄'})
 try:
     confirm(item,'北','T8','Test',13,4,2,existing)
     raise AssertionError('repeat accepted')
 except ValueError:
     pass
 report.spreadsheet.batch_update.assert_not_called()
-comparison.get_all_records.return_value = [row]
+set_live_row(row)
 defer = ns['defer_pending_comparison']
 defer(item)
 comparison.update.assert_called_once_with(range_name='K2', values=[['未確定']], raw=True)
 report.spreadsheet.batch_update.assert_not_called()
-comparison.get_all_records.return_value = [{**row, '處理狀態':'未確定'}]
+set_live_row({**row, '處理狀態':'未確定'})
 try:
     confirm(item,'北','T8','Test',13,4,2,existing)
     raise AssertionError('stale pre-deferral screen accepted')
@@ -84,7 +88,7 @@ report.spreadsheet.batch_update.assert_not_called()
 confirm({**item,'紀錄狀態':'未確定'},'北','T8','Test',13,4,2,existing)
 report.spreadsheet.batch_update.assert_called_once()
 report.spreadsheet.batch_update.reset_mock()
-comparison.get_all_records.return_value = [row]
+set_live_row(row)
 loader.return_value = pd.DataFrame([{**existing,'訂單數量':12}])
 try:
     confirm(item,'北','T8','Test',13,4,2,existing)
@@ -98,6 +102,24 @@ try:
     confirm(item,'北','T8','Test',13,4,2,existing)
     raise AssertionError('failure hidden')
 except RuntimeError:
+    pass
+comparison.batch_update.assert_not_called()
+comparison.get.reset_mock()
+report.spreadsheet.batch_update.reset_mock()
+mark = ns['mark_installation_items_recorded']
+assert mark([2], expected_item=item) == 1
+comparison.get.assert_called_once_with('A2:K2')
+comparison.get_all_records.assert_not_called()
+exclusion = comparison.batch_update.call_args.args[0][0]
+assert exclusion['range'] == 'J2:M2'
+assert json.loads(exclusion['values'][0][0])['_報告統計']['列入統計'] is False
+report.spreadsheet.batch_update.assert_not_called()
+comparison.batch_update.reset_mock()
+set_live_row({**row, '資料JSON': json.dumps({**raw, '訂單數量': 7})})
+try:
+    mark([2], expected_item=item)
+    raise AssertionError('changed source accepted')
+except ValueError:
     pass
 comparison.batch_update.assert_not_called()
 state.user_role = '工程師'

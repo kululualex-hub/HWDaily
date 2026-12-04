@@ -5222,23 +5222,31 @@ def load_unrecorded_installation_items():
     return unrecorded_items
 
 
-def mark_installation_items_recorded(sheet_rows, inclusion_details=None):
+def mark_installation_items_recorded(sheet_rows, inclusion_details=None, *, expected_item=None):
     """將指定比較紀錄列批次標記為已記錄。"""
     cleaned_rows = sorted({int(row_number) for row_number in sheet_rows})
     if not cleaned_rows:
         return 0
-    comparison_worksheet = get_installation_comparison_worksheet()
+    if expected_item is not None:
+        comparison_worksheet, expected_row, expected_payload = read_pending_comparison_item(expected_item)
+        if cleaned_rows != [expected_row]:
+            raise ValueError("比較項目列號不符，未更新狀態。")
+    else:
+        comparison_worksheet = get_installation_comparison_worksheet()
+        records = comparison_worksheet.get_all_records()
     processed_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     processor = f"{st.session_state.user_name} ({st.session_state.user_role})"
-    records = comparison_worksheet.get_all_records()
     updates = []
     for row_number in cleaned_rows:
-        if row_number < 2 or row_number - 2 >= len(records):
-            raise ValueError("比較項目不存在，請重新整理後再操作。")
-        source = records[row_number - 2]
-        if not source.get("比較ID") or source.get("紀錄類型") not in {"新增項目", "刪除項目", "數量變更"}:
-            raise ValueError("比較項目已刪除或格式不符，未更新狀態。")
-        payload = json.loads(str(source.get("資料JSON", "")))
+        if expected_item is not None:
+            payload = expected_payload
+        else:
+            if row_number < 2 or row_number - 2 >= len(records):
+                raise ValueError("比較項目不存在，請重新整理後再操作。")
+            source = records[row_number - 2]
+            if not source.get("比較ID") or source.get("紀錄類型") not in {"新增項目", "刪除項目", "數量變更"}:
+                raise ValueError("比較項目已刪除或格式不符，未更新狀態。")
+            payload = json.loads(str(source.get("資料JSON", "")))
         payload["_報告統計"] = {
             **(inclusion_details or {}), "列入統計": inclusion_details is not None,
             "處理時間": processed_time, "處理者": processor,
@@ -5268,7 +5276,7 @@ def mark_installation_items_recorded(sheet_rows, inclusion_details=None):
                 processed_time,
                 processor,
                 f"將 {len(cleaned_rows)} 筆客戶訂單差異項目標記為已記錄",
-                "未紀錄",
+                expected_item.get("紀錄狀態", "未紀錄") if expected_item is not None else "未紀錄",
                 "已記錄",
             ],
             table_range="A:E",
@@ -5408,19 +5416,21 @@ def read_pending_comparison_item(item):
     """重讀差異並核對列號、內容與目前狀態，避免對過期畫面寫入。"""
     if st.session_state.get("user_role") != "管理者":
         raise PermissionError("僅管理者可處理訂單差異。")
-    comparison_sheet = get_installation_comparison_worksheet()
-    rows = comparison_sheet.get_all_records()
     row_number = int(item["工作表列"])
-    if row_number < 2 or row_number - 2 >= len(rows):
+    if row_number < 2:
         raise ValueError("比較紀錄已變更，請重新整理。")
-    row = rows[row_number - 2]
-    current_status = str(row.get("處理狀態", "")).strip()
-    if (str(row.get("比較ID", "")).strip() != str(item.get("比較ID", "")).strip()
-            or row.get("紀錄類型") != item.get("差異分類")
+    comparison_sheet = get_installation_comparison_worksheet()
+    row = read_order_review_sheet(lambda: comparison_sheet.get(f"A{row_number}:K{row_number}"))
+    if not row or len(row[0]) < 11:
+        raise ValueError("比較紀錄已變更，請重新整理。")
+    comparison_id, record_type = (str(value).strip() for value in row[0][:2])
+    current_status = str(row[0][10]).strip()
+    if (not comparison_id or comparison_id != str(item.get("比較ID", "")).strip()
+            or record_type != item.get("差異分類")
             or current_status not in {"未紀錄", "未確定"}
             or current_status != item.get("紀錄狀態", "未紀錄")):
         raise ValueError("這筆差異已處理或已變更，未再次加算；請重新整理。")
-    payload = json.loads(row.get("資料JSON") or "{}")
+    payload = json.loads(row[0][9] or "{}")
     if payload != item.get("_原始差異資料"):
         raise ValueError("比較內容已變更，請重新選取並確認。")
     return comparison_sheet, row_number, payload
@@ -5543,8 +5553,7 @@ def show_unrecorded_report_dialog():
                 key=f"unrecorded_exclude_{sheet_row}_{dialog_key}",
             ):
                 try:
-                    read_pending_comparison_item(item)
-                    mark_installation_items_recorded([sheet_row])
+                    mark_installation_items_recorded([sheet_row], expected_item=item)
                     st.session_state.installation_unrecorded_pending = None
                     st.session_state.installation_unrecorded_flash = (
                         "此項目未列入報告統計，已改為「已記錄」。"
@@ -9104,6 +9113,14 @@ def render_admin_overview():
                       args=(page,), use_container_width=True)
 
 
+def render_active_user_tabs(tab_specs):
+    """保留所有有權限的分頁標籤，但只掛載目前開啟的頁面。"""
+    tabs = st.tabs(
+        [label for _, label in tab_specs], key="hwdaily_user_tabs", on_change="rerun"
+    )
+    return {tab_key: tab for (tab_key, _), tab in zip(tab_specs, tabs) if tab.open}
+
+
 tab_specs = [("morning", "🌅 晨會當日動態")]
 if can_add:
     tab_specs.append(("add", "📝 新增裝機紀錄"))
@@ -9154,8 +9171,7 @@ if can_edit:
     target = "dev_admin" if admin_page == "options" else admin_page
     tab_map = {target: st.container()}
 else:
-    tabs = st.tabs([label for _, label in tab_specs])
-    tab_map = {tab_key: tab for (tab_key, _), tab in zip(tab_specs, tabs)}
+    tab_map = render_active_user_tabs(tab_specs)
 tab1 = tab_map.get("morning")
 tab_report = tab_map.get("report")
 tab2 = tab_map.get("add")
@@ -9310,6 +9326,8 @@ if can_edit and tab_report is not None:
 # ==================== 分頁 2：新版新增裝機紀錄 ====================
 if tab2 is not None:
     with tab2:
+        if not can_edit:
+            st.caption("切換分頁前請先儲存；未送出的欄位或照片可能會重置。")
         # 正式版新增與搜尋共用新版設定及裝機資料。
         initialize_dev_cloud_data()
         if st.session_state.dev_cloud_load_error:
