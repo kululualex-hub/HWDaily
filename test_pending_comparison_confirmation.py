@@ -147,10 +147,12 @@ ui.session_state = SimpleNamespace(
 ui.columns.return_value = [MagicMock(), MagicMock(), MagicMock()]
 ui.button.side_effect = lambda label, **_: label == "未確定"
 defer_choice = Mock()
+verify_access = Mock(return_value=True)
 ui_ns = dict(st=ui, normalize_report_plant_name=ns["normalize_report_plant_name"],
-             defer_pending_comparison=defer_choice, load_unrecorded_installation_items=lambda: [])
+             defer_pending_comparison=defer_choice, load_unrecorded_installation_items=lambda: [],
+             verify_order_review_write_access=verify_access)
 ui_names = {"show_unrecorded_report_dialog", "dismiss_unrecorded_report_dialog",
-            "render_unrecorded_installation_items_panel"}
+            "render_unrecorded_installation_items_panel", "advance_unrecorded_report_dialog"}
 ui_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ui_names]
 for n in ui_nodes:
     n.decorator_list = []
@@ -159,6 +161,8 @@ ui_ns["show_unrecorded_report_dialog"]()
 assert [call.args[0] for call in ui.button.call_args_list] == [
     "是，列入統計", "未確定", "不列入，改為已記錄",
 ]
+advance = ui.button.call_args_list[0].kwargs["on_click"]
+verify_access.assert_called_once_with()
 defer_choice.assert_called_once_with(item)
 assert ui.session_state.installation_unrecorded_pending is None
 ui.segmented_control.return_value = "未確定分類"
@@ -167,4 +171,14 @@ assert "未確定分類" in ui.segmented_control.call_args.args[1]
 assert ui.segmented_control.call_args.kwargs["format_func"]("未確定分類") == "未確定分類（0）"
 ui.info.assert_called_once_with("目前沒有未紀錄項目。")
 ui.data_editor.assert_not_called()
+ui.session_state.installation_unrecorded_pending = {"步驟": "詢問", "項目": item}
+ui.rerun.reset_mock()
+verify_access.return_value = False
+defer_choice.reset_mock()
+ui_ns["show_unrecorded_report_dialog"]()
+defer_choice.assert_not_called()
+assert ui.session_state.installation_unrecorded_pending["項目"] == item
+advance()
+assert ui.session_state.installation_unrecorded_pending["步驟"] == "確認數量"
+ui.rerun.assert_not_called()
 print('pending comparison deltas, atomic confirmation and stale-state tests passed')

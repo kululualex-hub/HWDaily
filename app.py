@@ -4881,16 +4881,67 @@ def is_sheets_quota_error(error):
     )
 
 
-def read_order_review_sheet(fetch):
+def read_order_review_sheet(fetch, *, retry_connection=False):
     """只重試讀取；最多三次，短暫退避並加抖動避免同時重送。"""
     for delay in (2, 5):
         try:
             return fetch()
-        except gspread.exceptions.APIError as error:
-            if not is_sheets_quota_error(error):
+        except Exception as error:
+            if not (is_sheets_quota_error(error) or (retry_connection and is_account_connection_error(error))):
                 raise
             time.sleep(delay + secrets.randbelow(1000) / 1000)
     return fetch()
+
+
+def is_account_connection_error(error):
+    return isinstance(error, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
+
+
+def refresh_signed_in_account():
+    """即時重讀帳號，不以舊權限放行；只有暫時的讀取錯誤會重試。"""
+    session = st.session_state
+    if not session.get("logged_in") or session.get("account_guest_session") or session.get("user_id") == "guest":
+        return False
+    _, accounts = read_order_review_sheet(read_managed_accounts, retry_connection=True)
+    matches = [row for row in accounts if row["帳號"] == session.get("user_id")]
+    account = matches[0] if len(matches) == 1 else None
+    credential_version = hashlib.sha256(str(account.get("密碼", "")).encode()).hexdigest() if account else ""
+    previous_version = session.get("account_credential_version")
+    if not account or (previous_version and previous_version != credential_version):
+        session.logged_in = False
+        session.user_role = ""
+        session.user_permissions = {}
+        session.pop("account_credential_version", None)
+        return False
+    session.account_credential_version = credential_version
+    session.user_name = account.get("姓名", "")
+    session.user_role = account.get("權限", "")
+    session.user_permissions = permissions_for_account(role=session.user_role)
+    return True
+
+
+def show_account_verification_error(error, *, before_order_write=False):
+    if not before_order_write and st.session_state.get("installation_unrecorded_flash"):
+        st.success("上一筆訂單差異已成功儲存，不需要重新送出。")
+    prefix = "這次尚未寫入。" if before_order_write else ""
+    if is_sheets_quota_error(error):
+        st.warning(f"{prefix}Google Sheets 讀取次數暫時達上限，無法驗證帳號權限。請約 1 分鐘後再試。")
+    elif is_account_connection_error(error):
+        st.warning(f"{prefix}連線逾時或中斷，暫時無法驗證帳號權限。請稍後再試。")
+    else:
+        st.error(f"{prefix}無法確認帳號目前權限，請稍後再試；若持續發生，請聯絡管理者。")
+
+
+def verify_order_review_write_access():
+    try:
+        verified = refresh_signed_in_account()
+    except Exception as error:
+        show_account_verification_error(error, before_order_write=True)
+        return False
+    if not verified or st.session_state.get("user_role") != "管理者":
+        st.error("這次尚未寫入。登入已失效或帳號已無管理權限，請重新登入確認。")
+        return False
+    return True
 
 
 def show_order_review_load_error(context, error):
@@ -5497,6 +5548,13 @@ def dismiss_unrecorded_report_dialog():
     st.session_state.installation_unrecorded_grid_key += 1
 
 
+def advance_unrecorded_report_dialog():
+    """按鈕回呼會在視窗重跑前切換步驟，不需重載全頁。"""
+    pending = st.session_state.installation_unrecorded_pending
+    if pending and pending.get("步驟") == "詢問":
+        pending["步驟"] = "確認數量"
+
+
 @st.dialog("📋 處理未紀錄項目", on_dismiss=dismiss_unrecorded_report_dialog)
 def show_unrecorded_report_dialog():
     """詢問是否列入統計，並在寫入前提供可修改的數量確認畫面。"""
@@ -5523,14 +5581,13 @@ def show_unrecorded_report_dialog():
         st.warning("這筆差異是否要列入報告統計？")
         include_col, defer_col, exclude_col = st.columns(3)
         with include_col:
-            if st.button(
+            st.button(
                 "是，列入統計",
                 type="primary",
                 use_container_width=True,
                 key=f"unrecorded_include_{sheet_row}_{dialog_key}",
-            ):
-                st.session_state.installation_unrecorded_pending["步驟"] = "確認數量"
-                st.rerun()
+                on_click=advance_unrecorded_report_dialog,
+            )
         with defer_col:
             if st.button(
                 "未確定",
@@ -5539,6 +5596,8 @@ def show_unrecorded_report_dialog():
                 help="先移到「未確定分類」，保留待確認，不更新報告統計。",
                 key=f"unrecorded_defer_{sheet_row}_{dialog_key}",
             ):
+                if not verify_order_review_write_access():
+                    return
                 try:
                     defer_pending_comparison(item)
                     dismiss_unrecorded_report_dialog()
@@ -5552,6 +5611,8 @@ def show_unrecorded_report_dialog():
                 use_container_width=True,
                 key=f"unrecorded_exclude_{sheet_row}_{dialog_key}",
             ):
+                if not verify_order_review_write_access():
+                    return
                 try:
                     mark_installation_items_recorded([sheet_row], expected_item=item)
                     st.session_state.installation_unrecorded_pending = None
@@ -5757,6 +5818,8 @@ def show_unrecorded_report_dialog():
             elif confirmed_installed > confirmed_shipped:
                 st.error("已安裝數量不可大於已出貨數量。")
             else:
+                if not verify_order_review_write_access():
+                    return
                 try:
                     with st.spinner("正在更新報告並將差異改為已記錄..."):
                         confirm_pending_comparison(
@@ -5947,7 +6010,6 @@ def render_unrecorded_installation_items_panel(scope="report"):
             "項目": selected_item,
             "來源": scope,
         }
-        st.rerun()
 
     if (st.session_state.installation_unrecorded_pending
             and st.session_state.installation_unrecorded_pending.get("來源", "report") == scope):
@@ -7096,23 +7158,10 @@ if not st.session_state.logged_in:
 # 每次操作重新核對帳號，刪除／降權後不沿用舊登入權限。
 if not st.session_state.get("account_guest_session", st.session_state.user_id == "guest"):
     try:
-        _, current_accounts = read_managed_accounts()
-        current_matches = [a for a in current_accounts if a["帳號"] == st.session_state.user_id]
-        current_account = current_matches[0] if len(current_matches) == 1 else None
-        credential_version = hashlib.sha256(str(current_account.get("密碼", "")).encode()).hexdigest() if current_account else ""
-        if (not current_account or (st.session_state.get("account_credential_version")
-                and st.session_state.account_credential_version != credential_version)):
-            st.session_state.logged_in = False
-            st.session_state.user_role = ""
-            st.session_state.user_permissions = {}
-            st.session_state.pop("account_credential_version", None)
+        if not refresh_signed_in_account():
             st.rerun()
-        st.session_state.account_credential_version = credential_version
-        st.session_state.user_name = current_account.get("姓名", "")
-        st.session_state.user_role = current_account.get("權限", "")
-        st.session_state.user_permissions = permissions_for_account(role=st.session_state.user_role)
-    except Exception:
-        st.error("無法確認帳號目前權限，請稍後重新整理。")
+    except Exception as error:
+        show_account_verification_error(error)
         st.stop()
 
 # 權限定義

@@ -6,13 +6,16 @@ import secrets
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, call
 import gspread
+import requests
 
 source = Path(__file__).with_name('app.py').read_text(encoding='utf-8')
 compile(source, 'app.py', 'exec')
 tree = ast.parse(source)
-names = {'account_password_hash', 'account_password_matches', 'read_managed_accounts', 'save_managed_account'}
+names = {'account_password_hash', 'account_password_matches', 'read_managed_accounts', 'save_managed_account',
+         'is_sheets_quota_error', 'is_account_connection_error', 'read_order_review_sheet',
+         'refresh_signed_in_account', 'show_account_verification_error', 'verify_order_review_write_access'}
 nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
 sheet, log = Mock(), Mock()
 state = {'user_id':'admin','user_role':'管理者'}
@@ -72,6 +75,44 @@ rejects('刪除','001')
 state['user_role'] = '管理者'
 sheet.get_all_values.return_value = [headers, ['admin','secret','Admin','工程師','']]
 rejects('新增','003','x','業務','new-secret')
-assert 'account_credential_version != credential_version' in source
+class State(dict):
+    __setattr__ = dict.__setitem__
+    __getattr__ = dict.__getitem__
+
+
+ui = MagicMock()
+ui.session_state = State(user_id='admin', user_role='管理者', logged_in=True)
+sleep = Mock()
+ns.update(st=ui, requests=requests, time=SimpleNamespace(sleep=sleep),
+          secrets=SimpleNamespace(randbelow=lambda _: 0),
+          permissions_for_account=lambda *, role: {'is_admin': role == '管理者'})
+response = requests.Response()
+response.status_code = 429
+response._content = b'{"error":{"code":429,"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}'
+quota = gspread.exceptions.APIError(response)
+verify_write = ns['verify_order_review_write_access']
+sheet.get_all_values.reset_mock()
+sheet.get_all_values.side_effect = [quota, requests.exceptions.Timeout(), baseline]
+assert verify_write()
+assert sheet.get_all_values.call_count == 3
+assert sleep.call_args_list == [call(2.0), call(5.0)]
+
+sheet.get_all_values.side_effect = quota
+assert not verify_write()
+assert any('尚未寫入' in str(c) and '暫時達上限' in str(c) for c in ui.warning.call_args_list)
+assert ui.session_state.logged_in
+ui.session_state.installation_unrecorded_flash = '已成功'
+ns['show_account_verification_error'](quota)
+assert '不需要重新送出' in ui.success.call_args.args[0]
+
+sheet.get_all_values.side_effect = None
+sheet.get_all_values.return_value = [headers, ['admin', 'old-secret', 'admin', '工程師']]
+assert not verify_write()
+assert ui.session_state.user_role == '工程師' and ui.session_state.logged_in
+assert ui.session_state.user_permissions == {'is_admin': False}
+sheet.get_all_values.return_value = [headers, ['admin', 'changed', 'admin', '管理者']]
+assert not verify_write()
+assert not ui.session_state.logged_in and ui.session_state.user_role == ''
+assert 'account_credential_version' not in ui.session_state
 assert 'render_account_management()' in source
 print('account management security and lifecycle tests passed')
