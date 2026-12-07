@@ -1844,11 +1844,13 @@ def build_monthly_attendance_summary(
                         attendance_dates[legacy_name].add(record_date)
 
     summary_rows = []
+    missing_by_name = {}
     for installer_name, present_dates in attendance_dates.items():
         missing_dates = [
             work_date for work_date in checked_work_dates
             if work_date not in present_dates
         ]
+        missing_by_name[installer_name] = missing_dates
         summary_rows.append({
             "姓名": installer_name,
             "整月應出勤天數": len(work_dates),
@@ -1877,7 +1879,118 @@ def build_monthly_attendance_summary(
         "整月應出勤天數": len(work_dates),
         "截至統計日應出勤天數": len(checked_work_dates),
         "國定假日明細": holiday_details,
+        "未出勤日明細": missing_by_name,
     }
+
+
+ATTENDANCE_REASONS_SHEET = "未出勤原因"
+ATTENDANCE_REASONS_HEADERS = ["姓名", "未出勤日期", "原因", "更新時間", "更新者"]
+
+
+def get_attendance_reasons_sheet():
+    try:
+        return sh.worksheet(ATTENDANCE_REASONS_SHEET)
+    except gspread.exceptions.WorksheetNotFound:
+        return None
+
+
+def read_attendance_reason_values(sheet, period):
+    if sheet is None:
+        return {}, False
+    values = read_order_review_sheet(lambda: sheet.get("A1:C", value_render_option="UNFORMATTED_VALUE"))
+    if not values or not any(values):
+        return {}, False
+    if list(values[0]) != ATTENDANCE_REASONS_HEADERS[:3]:
+        raise ValueError("未出勤原因表的欄位格式不符。")
+    reasons = {}
+    for row in values[1:]:
+        if len(row) >= 2 and str(row[1]).startswith(f"{period}-"):
+            key = (str(row[0]), str(row[1]))
+            reason = str(row[2]).strip() if len(row) > 2 else ""
+            if reason:
+                reasons[key] = reason
+            else:
+                reasons.pop(key, None)
+    return reasons, True
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_monthly_attendance_reasons(period):
+    return read_attendance_reason_values(get_attendance_reasons_sheet(), period)[0]
+
+
+def save_monthly_attendance_reasons(period, person, allowed_dates, edited_rows, original_reasons):
+    if st.session_state.get("user_role") != "管理者":
+        raise PermissionError("只有管理者可以儲存未出勤原因。")
+    allowed = {day.isoformat() for day in allowed_dates}
+    changes = {}
+    seen = set()
+    for row in edited_rows:
+        day = str(row["日期"])
+        if day not in allowed or not day.startswith(f"{period}-") or day in seen:
+            raise ValueError("日期不在此人員的未出勤清單，請重新查詢。")
+        seen.add(day)
+        key = (person, day)
+        reason = str(row.get("原因") or "").strip()
+        if len(reason) > 500:
+            raise ValueError(f"{day} 的原因請勿超過 500 個字。")
+        if reason != original_reasons.get(key, ""):
+            changes[key] = reason
+    if not changes:
+        return 0
+
+    sheet = get_attendance_reasons_sheet()
+    live, has_header = read_attendance_reason_values(sheet, period)
+    if any(live.get(key, "") != original_reasons.get(key, "") for key in changes):
+        load_monthly_attendance_reasons.clear()
+        raise ValueError("原因已被其他人更新，請重新整理後再編輯。")
+    if sheet is None:
+        sheet = sh.add_worksheet(title=ATTENDANCE_REASONS_SHEET, rows=200, cols=5)
+    if not has_header:
+        sheet.update(range_name="A1:E1", values=[ATTENDANCE_REASONS_HEADERS], raw=True)
+    now = datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    sheet.append_rows(
+        [[name, day, reason, now, st.session_state.user_id] for (name, day), reason in changes.items()],
+        value_input_option="RAW", table_range="A:E",
+    )
+    load_monthly_attendance_reasons.clear()
+    return len(changes)
+
+
+def build_monthly_attendance_excel(period, summary_rows, missing_by_name, reasons):
+    output = io.BytesIO()
+    with xlsxwriter.Workbook(output, {"in_memory": True, "strings_to_formulas": False,
+                                     "strings_to_urls": False}) as workbook:
+        header = workbook.add_format({"bold": True, "bg_color": "#E8EDF3", "text_wrap": True})
+        title = workbook.add_format({"bold": True, "font_size": 14})
+        date_format = workbook.add_format({"num_format": "yyyy-mm-dd"})
+        reason_format = workbook.add_format({"text_wrap": True, "valign": "top"})
+        summary = workbook.add_worksheet("未出勤統計")
+        summary_columns = ["姓名", "整月應出勤天數", "截至統計日應出勤天數", "有裝機紀錄天數", "未出勤天數", "未出勤日期"]
+        details = workbook.add_worksheet("未出勤明細")
+        for sheet, columns in [(summary, summary_columns), (details, ["姓名", "未出勤日期", "原因"])]:
+            sheet.write(1, 1, f"{period} {sheet.name}", title)
+            sheet.write_row(3, 1, columns, header)
+            sheet.set_column(0, 0, 2)
+            sheet.freeze_panes(4, 0)
+        summary.set_column(1, 1, 20)
+        summary.set_column(2, 5, 24)
+        summary.set_column(6, 6, 42, reason_format)
+        details.set_column(1, 1, 20)
+        details.set_column(2, 2, 16)
+        details.set_column(3, 3, 65, reason_format)
+        detail_index = 4
+        for summary_index, row in enumerate(summary_rows, start=4):
+            person = row["姓名"]
+            summary.write_row(summary_index, 1, [row[column] for column in summary_columns])
+            for day in missing_by_name.get(person, []):
+                details.write_string(detail_index, 1, person)
+                details.write_datetime(detail_index, 2, day, date_format)
+                details.write_string(detail_index, 3, reasons.get((person, day.isoformat()), ""), reason_format)
+                detail_index += 1
+        summary.autofilter(3, 1, 3 + len(summary_rows), len(summary_columns))
+        details.autofilter(3, 1, detail_index - 1, 3)
+    return output.getvalue()
 
 
 def render_monthly_attendance_panel():
@@ -1982,6 +2095,58 @@ def render_monthly_attendance_panel():
             "未出勤日期": st.column_config.TextColumn("未出勤日期", width="large"),
         },
     )
+    period = f"{selected_year:04d}-{selected_month:02d}"
+    missing_by_name = attendance_info["未出勤日明細"]
+    st.markdown("#### 填寫未出勤原因")
+    if st.session_state.get("attendance_reason_flash"):
+        st.success(st.session_state.pop("attendance_reason_flash"))
+    person = st.selectbox("選擇人員", list(missing_by_name), index=None,
+                          placeholder="選擇要填寫原因的人員", key="attendance_reason_person")
+    try:
+        reasons = load_monthly_attendance_reasons(period)
+    except Exception as error:
+        show_order_review_load_error("未出勤原因讀取失敗", error)
+        return
+    if person:
+        missing_dates = missing_by_name.get(person, [])
+        if not missing_dates:
+            st.info("這位人員在所選月份沒有未出勤日。")
+        else:
+            st.caption("逐日填寫或修改原因；清空後儲存可移除目前顯示的原因，不影響未出勤天數。")
+            reason_rows = [{"日期": day.isoformat(), "原因": reasons.get((person, day.isoformat()), "")}
+                           for day in missing_dates]
+            form_key = hashlib.sha256(
+                json.dumps([period, person, reason_rows], ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:16]
+            revision = st.session_state.get("attendance_reason_revision", 0)
+            with st.form(f"attendance_reasons_{form_key}_{revision}"):
+                edited = st.data_editor(pd.DataFrame(reason_rows), hide_index=True, disabled=["日期"], width="stretch",
+                                        key=f"attendance_reason_grid_{form_key}_{revision}",
+                                        column_config={"原因": st.column_config.TextColumn("原因", max_chars=500)})
+                submitted = st.form_submit_button("儲存未出勤原因", type="primary")
+            if submitted:
+                try:
+                    saved = save_monthly_attendance_reasons(
+                        period, person, missing_dates, edited.fillna("").to_dict("records"), reasons
+                    )
+                except (PermissionError, ValueError) as error:
+                    st.error(str(error))
+                except Exception:
+                    st.warning("無法確認儲存結果，請重新整理後核對原因再試。")
+                else:
+                    if saved:
+                        st.session_state.attendance_reason_revision = revision + 1
+                        st.session_state.attendance_reason_flash = f"已儲存 {saved} 日的未出勤原因。"
+                        st.rerun()
+                    st.info("沒有變更需要儲存。")
+    only_selected = bool(person) and st.checkbox("Excel 只匯出選取的人員", key="attendance_export_selected_only")
+    summary_rows = (attendance_df.loc[attendance_df["姓名"].eq(person)] if only_selected else attendance_df).to_dict("records")
+    st.download_button("📥 匯出每月未出勤 Excel",
+                       data=lambda: build_monthly_attendance_excel(period, summary_rows, missing_by_name, reasons),
+                       file_name=f"每月未出勤_{period}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       on_click="ignore", key="attendance_excel_download",
+                       help="包含未出勤統計與逐日原因；只匯出已儲存的原因。")
 
 
 def render_report_area():
